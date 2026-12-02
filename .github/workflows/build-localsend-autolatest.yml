@@ -1,0 +1,119 @@
+name: Build LocalSend Portable ZIP and PAF (Auto Latest)
+on:
+  workflow_dispatch:
+    inputs:
+      release_version:
+        description: 'Official stable version (blank = latest)'
+        type: string
+        required: false
+        default: ''
+      architecture:
+        description: 'Windows application architecture'
+        type: choice
+        options: [x64, arm64]
+        default: x64
+      installer_engine:
+        description: 'Independent NSIS or official PortableApps.com source engine'
+        type: choice
+        options: [custom-nsis, official]
+        default: custom-nsis
+      package_revision:
+        description: 'New revision for rebuilding the same release, e.g. r2'
+        type: string
+        default: r1
+        required: true
+      publish:
+        description: 'Publish ZIP and PAF to GitHub Releases (false = local CI validation only)'
+        type: boolean
+        default: true
+  schedule:
+    - cron: '17 5 * * 1'
+permissions:
+  contents: read
+concurrency:
+  group: localsend-autolatest
+  cancel-in-progress: false
+jobs:
+  discover:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.resolve.outputs.version }}
+      architecture: ${{ steps.resolve.outputs.architecture }}
+      engine: ${{ steps.resolve.outputs.engine }}
+      revision: ${{ steps.resolve.outputs.revision }}
+      digest: ${{ steps.resolve.outputs.digest }}
+      tag: ${{ steps.resolve.outputs.tag }}
+      zip: ${{ steps.resolve.outputs.zip }}
+      paf: ${{ steps.resolve.outputs.paf }}
+      title: ${{ steps.resolve.outputs.title }}
+      build: ${{ steps.resolve.outputs.build }}
+      publish: ${{ steps.resolve.outputs.publish }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Run integration tests
+        run: python -m unittest discover -s tests -p 'test_auto_latest.py' -v
+      - name: Resolve upstream and release status
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_VERSION: ${{ inputs.release_version }}
+          INPUT_ARCH: ${{ inputs.architecture || vars.LOCALSEND_SCHEDULED_ARCH || 'x64' }}
+          INPUT_ENGINE: ${{ inputs.installer_engine || vars.LOCALSEND_SCHEDULED_ENGINE || 'custom-nsis' }}
+          INPUT_REVISION: ${{ inputs.package_revision || vars.LOCALSEND_SCHEDULED_REVISION || 'r1' }}
+          INPUT_PUBLISH: ${{ (github.event_name == 'workflow_dispatch' && inputs.publish) || (github.event_name == 'schedule' && vars.LOCALSEND_SCHEDULED_PUBLISH == 'true') }}
+        run: python builder/auto_latest.py discover
+  package:
+    needs: discover
+    if: needs.discover.outputs.build == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 45
+    permissions:
+      contents: write
+    env:
+      BUILD_VERSION: ${{ needs.discover.outputs.version }}
+      BUILD_ARCH: ${{ needs.discover.outputs.architecture }}
+      BUILD_ENGINE: ${{ needs.discover.outputs.engine }}
+      BUILD_REVISION: ${{ needs.discover.outputs.revision }}
+      BUILD_DIGEST: ${{ needs.discover.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Install original builder dependency
+        run: python -m pip install 'Pillow>=10,<13'
+      - name: Run original and integration tests
+        run: python -m unittest discover -s tests -p 'test_*.py' -v
+      - name: Build verified portable ZIP and stage installer
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python builder/auto_latest.py stage
+      - name: Build installer with shared package builder
+        id: paf
+        uses: vhick/Portable-Package-Builder@v1.1.0
+        with:
+          source-dir: autolatest-stage/LocalSendPortable
+          output-dir: autolatest-dist
+          engine: ${{ needs.discover.outputs.engine }}
+          running-exe: 'App\LocalSend\localsend_app.exe'
+          package-revision: ${{ needs.discover.outputs.revision }}
+      - name: Validate expected outputs and provenance
+        run: python builder/auto_latest.py verify
+      - name: Publish or validate through shared publisher
+        uses: vhick/portable-release-publisher@v1.1.1
+        with:
+          files: |
+            autolatest-dist/${{ needs.discover.outputs.zip }}
+            autolatest-dist/${{ needs.discover.outputs.paf }}
+          tag: ${{ needs.discover.outputs.tag }}
+          release-title: ${{ needs.discover.outputs.title }}
+          prune: 'false'
+          dry-run: ${{ needs.discover.outputs.publish != 'true' }}
